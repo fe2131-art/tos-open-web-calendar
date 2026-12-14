@@ -1,0 +1,103 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Open Web Calendar v1.51 is a web viewer for ICS calendars:
+    # enter calendar links and it renders them as a web calendar.
+    # Open http://<NAS>:19198 after install, then add the URL of
+    # an .ics file (for example a public or Nextcloud calendar).
+    # Packaged unmodified from the official
+    # niccokunzmann/open-web-calendar Docker Hub image,
+    # version-pinned v1.51 for amd64 and arm64 (verified from the
+    # Docker Hub API), not latest. Licence: GPL-2.0 (upstream
+    # LICENSE bundled verbatim as upstream-LICENSE.txt). This
+    # package is not affiliated with or endorsed by the Open Web
+    # Calendar project (Nicco Kunzmann); the name is used only to
+    # identify the unmodified software.
+    # One container; no external database, no accounts. Fetched
+    # calendars are cached in the app data folder below (the
+    # requests-cache filesystem backend, CACHE_DIRECTORY). The
+    # server is gunicorn (4 workers) on container port 5000: the
+    # image defaults to PORT=80, but this package overrides it to
+    # 5000 so the server can bind as an unprivileged user.
+    image: niccokunzmann/open-web-calendar:v1.51
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # Web UI only: <NAS>:19198 (5000 inside the container, the
+    # only published port). WARNING: no login by design, and the
+    # server fetches any calendar URL a visitor enters, including
+    # addresses on the local network (SSRF, upstream issue #250;
+    # upstream recommends a filtering proxy, which a single
+    # container package cannot provide). Keep port 19198 on a
+    # trusted LAN only, never expose it directly to the internet
+    # or through port forwarding, and reach it from outside only
+    # through a VPN (see the .lang).
+    ports:
+      - "19198:5000"
+    # App data folder: cache/ holds the fetched-calendar cache
+    # (open-web-calendar-cache/) and .secrets/ with the generated
+    # encryption key below. The cache is disposable; deleting it
+    # only re-fetches calendars. Back up .secrets/ if you share
+    # encrypted calendar links, or those links stop working.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/cache:/app-cache
+    # Configuration by environment only; no credential is set
+    # here. PORT=5000 so gunicorn binds an unprivileged port.
+    # CACHE_DIRECTORY moves the requests cache into the app data
+    # folder. ALLOWED_HOSTS is left empty (upstream default),
+    # which permits every client host; restricting it would only
+    # filter the Host header, not the calendar URLs fetched, so
+    # it is not a substitute for keeping the port on a trusted
+    # LAN. no_proxy keeps the healthcheck probe on loopback.
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - PORT=5000
+      - CACHE_DIRECTORY=/app-cache
+      - no_proxy=127.0.0.1,localhost
+    # The image ships no USER (Dockerfile: python:3.14-alpine,
+    # entrypoint /bin/sh start-service.sh, runs as root by
+    # default). This package runs it as 1000:1000 instead: the
+    # server only needs to listen on port 5000, read its own
+    # files, and write the cache folder, all of which work as
+    # uid 1000, so no root phase exists at any point and no root
+    # exemption is needed.
+    user: "1000:1000"
+    # The stock entrypoint starts gunicorn directly. This
+    # package wraps it only to generate the encryption key
+    # (OWC_ENCRYPTION_KEYS) on first start: the key encrypts
+    # calendar URLs inside share links (upstream docs: generate
+    # with `python3 -m open_web_calendar.new_key` or visit
+    # /new-key). Without a key the app still works but share
+    # links carry plain URLs. The key is generated once with the
+    # cryptography library already in the image, saved mode 600
+    # in the data folder as .secrets/owc-encryption-key.txt,
+    # reused on later starts, never logged, then the stock
+    # entrypoint is exec'd unchanged.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mkdir -p /app-cache/.secrets
+        if [ ! -s /app-cache/.secrets/owc-encryption-key.txt ]; then
+          python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())" > /app-cache/.secrets/owc-encryption-key.txt
+          chmod 600 /app-cache/.secrets/owc-encryption-key.txt
+        fi
+        export OWC_ENCRYPTION_KEYS="$(cat /app-cache/.secrets/owc-encryption-key.txt)"
+        exec /bin/sh start-service.sh
+    # The front page answers 200 once gunicorn and Flask are up;
+    # it needs no account and no calendar URL. Probed with the
+    # image's own Python (urllib, proxy bypassed so the probe
+    # always goes directly to loopback). The server starts in a
+    # few seconds, so start_period is short.
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open('http://127.0.0.1:5000/', timeout=5)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19198
+    protocol: http
